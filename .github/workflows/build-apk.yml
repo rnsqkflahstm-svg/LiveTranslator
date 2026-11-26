@@ -1,0 +1,969 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+      - name: Write source
+        run: |
+          mkdir -p src
+          cat > src/settings.gradle.kts <<'END_OF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "LiveTranslator"
+          include(":app")
+          END_OF_FILE
+          cat > src/build.gradle.kts <<'END_OF_FILE'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          END_OF_FILE
+          cat > src/gradle.properties <<'END_OF_FILE'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          END_OF_FILE
+          mkdir -p src/app
+          cat > src/app/build.gradle.kts <<'END_OF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.livetranslate.app"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.livetranslate.app"
+                  minSdk = 29          // 다른 앱 소리 캡처(AudioPlaybackCapture)는 Android 10+
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "0.1.0"
+                  ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              lint { abortOnError = false; checkReleaseBuilds = false }
+          }
+
+          dependencies {
+              // 온디바이스 음성 인식 (오프라인, 스트리밍)
+              implementation("com.alphacephei:vosk-android:0.3.47@aar")
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              // 온디바이스 번역 (오프라인)
+              implementation("com.google.mlkit:translate:17.0.3")
+          }
+          END_OF_FILE
+          mkdir -p src/app/src/main
+          cat > src/app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+              <!-- 이 앱 자신의 소리는 캡처되지 않도록 -->
+              <application
+                  android:allowAudioPlaybackCapture="false"
+                  android:label="@string/app_name"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".TranslatorService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|microphone" />
+              </application>
+          </manifest>
+          END_OF_FILE
+          mkdir -p src/app/src/main/res/values
+          cat > src/app/src/main/res/values/strings.xml <<'END_OF_FILE'
+          <resources>
+              <string name="app_name">실시간 번역</string>
+          </resources>
+          END_OF_FILE
+          mkdir -p src/app/src/main/res/drawable
+          cat > src/app/src/main/res/drawable/overlay_bg.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#D9101418" />
+              <corners android:radius="16dp" />
+          </shape>
+          END_OF_FILE
+          mkdir -p src/app/src/main/res/layout
+          cat > src/app/src/main/res/layout/activity_main.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent">
+          <LinearLayout
+              android:layout_width="match_parent" android:layout_height="wrap_content"
+              android:orientation="vertical" android:padding="20dp">
+
+              <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:text="원본 언어 → 한국어" android:textStyle="bold" android:textSize="16sp" />
+              <RadioGroup android:id="@+id/langGroup" android:layout_width="match_parent"
+                  android:layout_height="wrap_content" android:orientation="horizontal">
+                  <RadioButton android:id="@+id/langJa" android:layout_width="wrap_content"
+                      android:layout_height="wrap_content" android:text="日本語" android:checked="true" />
+                  <RadioButton android:id="@+id/langEn" android:layout_width="wrap_content"
+                      android:layout_height="wrap_content" android:text="English" />
+                  <RadioButton android:id="@+id/langZh" android:layout_width="wrap_content"
+                      android:layout_height="wrap_content" android:text="中文" />
+              </RadioGroup>
+
+              <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:layout_marginTop="16dp"
+                  android:text="소리 입력" android:textStyle="bold" android:textSize="16sp" />
+              <RadioGroup android:id="@+id/sourceGroup" android:layout_width="match_parent"
+                  android:layout_height="wrap_content">
+                  <RadioButton android:id="@+id/srcApp" android:layout_width="wrap_content"
+                      android:layout_height="wrap_content" android:checked="true"
+                      android:text="폰에서 재생 중인 소리 (유튜브·애니·음악)" />
+                  <RadioButton android:id="@+id/srcMic" android:layout_width="wrap_content"
+                      android:layout_height="wrap_content" android:text="마이크 (대화·주변 소리)" />
+              </RadioGroup>
+
+              <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:layout_marginTop="16dp"
+                  android:text="음성 읽기" android:textStyle="bold" android:textSize="16sp" />
+              <Switch android:id="@+id/swSpeak" android:layout_width="match_parent"
+                  android:layout_height="wrap_content" android:checked="true"
+                  android:text="번역을 소리로 읽어주기" />
+              <Switch android:id="@+id/swHeadsetOnly" android:layout_width="match_parent"
+                  android:layout_height="wrap_content" android:checked="true"
+                  android:text="이어폰 연결됐을 때만 읽기" />
+              <Switch android:id="@+id/swDuck" android:layout_width="match_parent"
+                  android:layout_height="wrap_content" android:checked="true"
+                  android:text="읽는 동안 원래 소리 줄이기" />
+
+              <Button android:id="@+id/btnOverlay" android:layout_width="match_parent"
+                  android:layout_height="wrap_content" android:layout_marginTop="20dp"
+                  android:text="① 다른 앱 위에 표시 권한 허용" />
+              <Button android:id="@+id/btnDownload" android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="② 선택한 언어 모델 다운로드 (최초 1회, Wi-Fi 권장)" />
+              <ProgressBar android:id="@+id/progress" style="@android:style/Widget.Material.ProgressBar.Horizontal"
+                  android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:max="100" android:visibility="gone" />
+              <Button android:id="@+id/btnStart" android:layout_width="match_parent"
+                  android:layout_height="wrap_content" android:text="③ 번역 시작" />
+              <Button android:id="@+id/btnStop" android:layout_width="match_parent"
+                  android:layout_height="wrap_content" android:text="번역 중지" />
+
+              <TextView android:id="@+id/status" android:layout_width="match_parent"
+                  android:layout_height="wrap_content" android:layout_marginTop="16dp"
+                  android:textSize="14sp" />
+
+              <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:layout_marginTop="16dp" android:textSize="12sp" android:textColor="#777777"
+                  android:text="• 모델을 받은 뒤에는 인터넷 없이 기기 안에서만 동작합니다.\n• 넷플릭스 등 일부 앱은 소리 캡처를 막아 두어 번역되지 않습니다. 이때는 마이크 모드를 쓰세요.\n• 노래는 반주 때문에 인식률이 낮습니다. 노래는 음성 읽기를 끄고 자막으로 보는 걸 추천합니다." />
+          </LinearLayout>
+          </ScrollView>
+          END_OF_FILE
+          mkdir -p src/app/src/main/java/com/livetranslate/app
+          cat > src/app/src/main/java/com/livetranslate/app/Lang.kt <<'END_OF_FILE'
+          package com.livetranslate.app
+
+          import com.google.mlkit.nl.translate.TranslateLanguage
+
+          /** 지원 원본 언어. 번역 대상은 항상 한국어. */
+          enum class Lang(
+              val code: String,
+              val label: String,
+              val mlkit: String,
+              val voskUrl: String,
+              /** 일본어·중국어는 Vosk가 단어 사이에 공백을 넣으므로 제거 */
+              val joinWithoutSpace: Boolean,
+          ) {
+              JA("ja", "日本語", TranslateLanguage.JAPANESE,
+                  "https://alphacephei.com/vosk/models/vosk-model-small-ja-0.22.zip", true),
+              EN("en", "English", TranslateLanguage.ENGLISH,
+                  "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip", false),
+              ZH("zh", "中文", TranslateLanguage.CHINESE,
+                  "https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip", true);
+
+              companion object {
+                  fun of(code: String?) = entries.firstOrNull { it.code == code } ?: JA
+              }
+          }
+          END_OF_FILE
+          mkdir -p src/app/src/main/java/com/livetranslate/app
+          cat > src/app/src/main/java/com/livetranslate/app/MainActivity.kt <<'END_OF_FILE'
+          package com.livetranslate.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.View
+          import android.widget.Button
+          import android.widget.ProgressBar
+          import android.widget.RadioGroup
+          import android.widget.Switch
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              private lateinit var langGroup: RadioGroup
+              private lateinit var sourceGroup: RadioGroup
+              private lateinit var swSpeak: Switch
+              private lateinit var swHeadsetOnly: Switch
+              private lateinit var swDuck: Switch
+              private lateinit var status: TextView
+              private lateinit var progress: ProgressBar
+              private lateinit var btnDownload: Button
+
+              private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  langGroup = findViewById<RadioGroup>(R.id.langGroup)!!
+                  sourceGroup = findViewById<RadioGroup>(R.id.sourceGroup)!!
+                  swSpeak = findViewById<Switch>(R.id.swSpeak)!!
+                  swHeadsetOnly = findViewById<Switch>(R.id.swHeadsetOnly)!!
+                  swDuck = findViewById<Switch>(R.id.swDuck)!!
+                  status = findViewById<TextView>(R.id.status)!!
+                  progress = findViewById<ProgressBar>(R.id.progress)!!
+                  btnDownload = findViewById<Button>(R.id.btnDownload)!!
+
+                  restorePrefs()
+                  langGroup.setOnCheckedChangeListener { _, _ -> savePrefs(); refresh() }
+
+                  findViewById<Button>(R.id.btnOverlay)!!.setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:$packageName")))
+                  }
+                  btnDownload.setOnClickListener { download() }
+                  findViewById<Button>(R.id.btnStart)!!.setOnClickListener { start() }
+                  findViewById<Button>(R.id.btnStop)!!.setOnClickListener { TranslatorService.stop(this) }
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTI)
+                  }
+              }
+
+              override fun onResume() { super.onResume(); refresh() }
+
+              private fun selectedLang() = when (langGroup.checkedRadioButtonId) {
+                  R.id.langEn -> Lang.EN
+                  R.id.langZh -> Lang.ZH
+                  else -> Lang.JA
+              }
+
+              private fun useMic() = sourceGroup.checkedRadioButtonId == R.id.srcMic
+
+              private fun refresh() {
+                  val lang = selectedLang()
+                  val overlayOk = Settings.canDrawOverlays(this)
+                  val modelOk = ModelManager.isVoskReady(this, lang)
+                  status.text = buildString {
+                      append(if (overlayOk) "✅ 다른 앱 위에 표시 권한\n" else "❌ 다른 앱 위에 표시 권한 필요\n")
+                      append(if (modelOk) "✅ ${lang.label} 음성 인식 모델 준비됨\n" else "❌ ${lang.label} 모델 다운로드 필요\n")
+                  }
+              }
+
+              private fun download() {
+                  val lang = selectedLang()
+                  btnDownload.isEnabled = false
+                  progress.visibility = View.VISIBLE
+                  Thread {
+                      try {
+                          ModelManager.downloadAll(this, lang) { pct, msg ->
+                              runOnUiThread { progress.progress = pct; status.text = msg }
+                          }
+                          runOnUiThread { refresh(); status.append("✅ 번역 모델 준비됨") }
+                      } catch (e: Exception) {
+                          runOnUiThread { status.text = "다운로드 실패: ${e.message}" }
+                      } finally {
+                          runOnUiThread { btnDownload.isEnabled = true; progress.visibility = View.GONE }
+                      }
+                  }.start()
+              }
+
+              private fun start() {
+                  savePrefs()
+                  if (!Settings.canDrawOverlays(this)) {
+                      status.text = "먼저 ① 다른 앱 위에 표시 권한을 허용하세요."; return
+                  }
+                  if (!ModelManager.isVoskReady(this, selectedLang())) {
+                      status.text = "먼저 ② 모델을 다운로드하세요."; return
+                  }
+                  // 재생 소리 캡처도 RECORD_AUDIO 권한이 필요
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO); return
+                  }
+                  if (useMic()) {
+                      launchService(null, 0)
+                  } else {
+                      val mpm = getSystemService(MediaProjectionManager::class.java)!!
+                      @Suppress("DEPRECATION")
+                      startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJECTION)
+                  }
+              }
+
+              private fun launchService(data: Intent?, code: Int) {
+                  val i = Intent(this, TranslatorService::class.java)
+                      .setAction(TranslatorService.ACTION_START)
+                      .putExtra(TranslatorService.EXTRA_LANG, selectedLang().code)
+                      .putExtra(TranslatorService.EXTRA_MIC, useMic())
+                      .putExtra(TranslatorService.EXTRA_SPEAK, swSpeak.isChecked)
+                      .putExtra(TranslatorService.EXTRA_HEADSET_ONLY, swHeadsetOnly.isChecked)
+                      .putExtra(TranslatorService.EXTRA_DUCK, swDuck.isChecked)
+                      .putExtra(TranslatorService.EXTRA_RESULT_CODE, code)
+                  if (data != null) i.putExtra(TranslatorService.EXTRA_RESULT_DATA, data)
+                  startForegroundService(i)
+                  status.text = "번역을 시작했습니다. 이제 다른 앱을 열어 보세요."
+                  moveTaskToBack(true)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  @Suppress("DEPRECATION")
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQ_PROJECTION) {
+                      if (resultCode == RESULT_OK && data != null) launchService(data, resultCode)
+                      else status.text = "화면/소리 캡처를 허용해야 재생 소리를 번역할 수 있습니다."
+                  }
+              }
+
+              override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
+                  super.onRequestPermissionsResult(code, perms, results)
+                  if (code == REQ_AUDIO && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) start()
+              }
+
+              private fun restorePrefs() {
+                  when (prefs.getString("lang", "ja")) {
+                      "en" -> langGroup.check(R.id.langEn)
+                      "zh" -> langGroup.check(R.id.langZh)
+                      else -> langGroup.check(R.id.langJa)
+                  }
+                  sourceGroup.check(if (prefs.getBoolean("mic", false)) R.id.srcMic else R.id.srcApp)
+                  swSpeak.isChecked = prefs.getBoolean("speak", true)
+                  swHeadsetOnly.isChecked = prefs.getBoolean("headsetOnly", true)
+                  swDuck.isChecked = prefs.getBoolean("duck", true)
+              }
+
+              private fun savePrefs() {
+                  prefs.edit()
+                      .putString("lang", selectedLang().code)
+                      .putBoolean("mic", useMic())
+                      .putBoolean("speak", swSpeak.isChecked)
+                      .putBoolean("headsetOnly", swHeadsetOnly.isChecked)
+                      .putBoolean("duck", swDuck.isChecked)
+                      .apply()
+              }
+
+              companion object {
+                  private const val REQ_PROJECTION = 1
+                  private const val REQ_AUDIO = 2
+                  private const val REQ_NOTI = 3
+              }
+          }
+          END_OF_FILE
+          mkdir -p src/app/src/main/java/com/livetranslate/app
+          cat > src/app/src/main/java/com/livetranslate/app/ModelManager.kt <<'END_OF_FILE'
+          package com.livetranslate.app
+
+          import android.content.Context
+          import com.google.mlkit.common.model.DownloadConditions
+          import com.google.mlkit.nl.translate.TranslateLanguage
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.TranslatorOptions
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.concurrent.CountDownLatch
+          import java.util.zip.ZipInputStream
+
+          /** 음성 인식(Vosk)·번역(ML Kit) 모델을 기기에 내려받아 둔다. 이후엔 오프라인 동작. */
+          object ModelManager {
+
+              private fun root(ctx: Context, lang: Lang) = File(ctx.filesDir, "vosk/${lang.code}")
+
+              /** 압축을 푼 Vosk 모델 폴더(내부의 실제 모델 디렉터리) 또는 null */
+              fun voskModelDir(ctx: Context, lang: Lang): File? {
+                  val r = root(ctx, lang)
+                  if (!File(r, ".done").exists()) return null
+                  return r.listFiles()?.firstOrNull { it.isDirectory }
+              }
+
+              fun isVoskReady(ctx: Context, lang: Lang) = voskModelDir(ctx, lang) != null
+
+              fun translatorOptions(lang: Lang) = TranslatorOptions.Builder()
+                  .setSourceLanguage(lang.mlkit)
+                  .setTargetLanguage(TranslateLanguage.KOREAN)
+                  .build()
+
+              /**
+               * 백그라운드 스레드에서 호출. progress(0..100, 설명), 실패 시 예외.
+               */
+              fun downloadAll(ctx: Context, lang: Lang, progress: (Int, String) -> Unit) {
+                  if (!isVoskReady(ctx, lang)) downloadVosk(ctx, lang, progress)
+
+                  progress(95, "번역 모델 받는 중…")
+                  val translator = Translation.getClient(translatorOptions(lang))
+                  val latch = CountDownLatch(1)
+                  var error: Exception? = null
+                  translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                      .addOnSuccessListener { latch.countDown() }
+                      .addOnFailureListener { error = it; latch.countDown() }
+                  latch.await()
+                  translator.close()
+                  error?.let { throw it }
+                  progress(100, "완료")
+              }
+
+              private fun downloadVosk(ctx: Context, lang: Lang, progress: (Int, String) -> Unit) {
+                  val dir = root(ctx, lang)
+                  dir.deleteRecursively()
+                  dir.mkdirs()
+                  val zip = File(ctx.cacheDir, "vosk-${lang.code}.zip")
+
+                  val conn = URL(lang.voskUrl).openConnection() as HttpURLConnection
+                  conn.connectTimeout = 15000
+                  conn.readTimeout = 30000
+                  val total = conn.contentLengthLong
+                  conn.inputStream.use { input ->
+                      zip.outputStream().use { out ->
+                          val buf = ByteArray(64 * 1024)
+                          var read = 0L
+                          var lastPct = -1
+                          while (true) {
+                              val n = input.read(buf)
+                              if (n < 0) break
+                              out.write(buf, 0, n)
+                              read += n
+                              if (total > 0) {
+                                  val pct = (read * 85 / total).toInt()
+                                  if (pct != lastPct) {
+                                      lastPct = pct
+                                      progress(pct, "음성 인식 모델 받는 중… ${read / 1_000_000}MB / ${total / 1_000_000}MB")
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  progress(88, "압축 푸는 중…")
+                  val canonicalRoot = dir.canonicalPath + File.separator
+                  ZipInputStream(zip.inputStream().buffered()).use { zis ->
+                      while (true) {
+                          val e = zis.nextEntry ?: break
+                          val f = File(dir, e.name)
+                          if (!f.canonicalPath.startsWith(canonicalRoot)) continue // zip slip 방지
+                          if (e.isDirectory) f.mkdirs() else {
+                              f.parentFile?.mkdirs()
+                              f.outputStream().use { zis.copyTo(it) }
+                          }
+                      }
+                  }
+                  zip.delete()
+                  File(dir, ".done").writeText("ok")
+              }
+          }
+          END_OF_FILE
+          mkdir -p src/app/src/main/java/com/livetranslate/app
+          cat > src/app/src/main/java/com/livetranslate/app/Overlay.kt <<'END_OF_FILE'
+          package com.livetranslate.app
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          /** 다른 앱 위에 떠 있는 자막창. 드래그로 이동, ✕로 번역 종료. */
+          class Overlay(private val ctx: Context, private val onClose: () -> Unit) {
+
+              private val wm = ctx.getSystemService(WindowManager::class.java)!!
+              private val dp = { v: Float ->
+                  TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, ctx.resources.displayMetrics).toInt()
+              }
+
+              private val status = TextView(ctx).apply {
+                  setTextColor(Color.parseColor("#8FD3FF")); textSize = 11f
+              }
+              private val close = TextView(ctx).apply {
+                  text = "✕"; setTextColor(Color.WHITE); textSize = 16f
+                  setPadding(dp(12f), 0, dp(4f), 0)
+                  setOnClickListener { onClose() }
+              }
+              private val original = TextView(ctx).apply {
+                  setTextColor(Color.parseColor("#B0B8C0")); textSize = 13f; maxLines = 2
+              }
+              private val prevTranslation = TextView(ctx).apply {
+                  setTextColor(Color.parseColor("#9AA3AB")); textSize = 14f; maxLines = 2
+              }
+              private val translation = TextView(ctx).apply {
+                  setTextColor(Color.WHITE); textSize = 19f; maxLines = 3
+              }
+
+              private val root = LinearLayout(ctx).apply {
+                  orientation = LinearLayout.VERTICAL
+                  setBackgroundResource(R.drawable.overlay_bg)
+                  setPadding(dp(14f), dp(8f), dp(14f), dp(12f))
+                  addView(LinearLayout(ctx).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+                      addView(close)
+                  })
+                  addView(prevTranslation)
+                  addView(translation)
+                  addView(original)
+              }
+
+              private val params = WindowManager.LayoutParams(
+                  WindowManager.LayoutParams.MATCH_PARENT,
+                  WindowManager.LayoutParams.WRAP_CONTENT,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                  PixelFormat.TRANSLUCENT,
+              ).apply {
+                  gravity = Gravity.TOP or Gravity.START
+                  x = 0; y = dp(120f)
+                  horizontalMargin = 0.03f
+              }
+
+              private var shown = false
+
+              @SuppressLint("ClickableViewAccessibility")
+              fun show() {
+                  if (shown) return
+                  var startY = 0; var touchY = 0f
+                  root.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { startY = params.y; touchY = e.rawY; true }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.y = (startY + (e.rawY - touchY)).toInt().coerceAtLeast(0)
+                              wm.updateViewLayout(root, params); true
+                          }
+                          else -> false
+                      }
+                  }
+                  wm.addView(root, params)
+                  shown = true
+                  setStatus("준비 중…")
+              }
+
+              fun setStatus(s: String) = post { status.text = s }
+
+              /** 인식 중인 원문(중간 결과) */
+              fun setPartial(text: String) = post { original.text = text }
+
+              /** 확정 번역 */
+              fun setTranslation(src: String, ko: String) = post {
+                  if (translation.text.isNotEmpty()) prevTranslation.text = translation.text
+                  translation.text = ko
+                  original.text = src
+              }
+
+              private fun post(block: () -> Unit) { root.post(block) }
+
+              fun hide() {
+                  if (shown) runCatching { wm.removeView(root) }
+                  shown = false
+              }
+          }
+          END_OF_FILE
+          mkdir -p src/app/src/main/java/com/livetranslate/app
+          cat > src/app/src/main/java/com/livetranslate/app/Speaker.kt <<'END_OF_FILE'
+          package com.livetranslate.app
+
+          import android.content.Context
+          import android.media.AudioAttributes
+          import android.media.AudioDeviceInfo
+          import android.media.AudioFocusRequest
+          import android.media.AudioManager
+          import android.os.Bundle
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import java.util.Locale
+          import java.util.concurrent.atomic.AtomicInteger
+
+          /**
+           * 번역문을 한국어 음성으로 읽어준다.
+           * - 이어폰이 꽂혀 있으면 시스템이 자동으로 이어폰으로 출력한다.
+           * - USAGE_ASSISTANCE_NAVIGATION_GUIDANCE 로 재생하므로 "재생 소리 캡처"에
+           *   다시 잡히지 않는다(캡처는 MEDIA/GAME/UNKNOWN 용도만 잡음).
+           */
+          class Speaker(context: Context, private val duck: Boolean) : TextToSpeech.OnInitListener {
+
+              private val audio = context.getSystemService(AudioManager::class.java)!!
+              private val attrs = AudioAttributes.Builder()
+                  .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                  .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                  .build()
+              private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                  .setAudioAttributes(attrs)
+                  .build()
+              private val tts = TextToSpeech(context.applicationContext, this)
+              private var ready = false
+              private val pending = AtomicInteger(0)
+              private var counter = 0
+
+              override fun onInit(status: Int) {
+                  if (status != TextToSpeech.SUCCESS) return
+                  tts.setLanguage(Locale.KOREAN)
+                  tts.setAudioAttributes(attrs)
+                  tts.setSpeechRate(1.15f)
+                  tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(id: String?) {}
+                      override fun onDone(id: String?) = finished()
+                      @Deprecated("deprecated") override fun onError(id: String?) = finished()
+                      override fun onError(id: String?, errorCode: Int) = finished()
+                  })
+                  ready = true
+              }
+
+              private fun finished() {
+                  if (pending.decrementAndGet() <= 0) {
+                      pending.set(0)
+                      if (duck) audio.abandonAudioFocusRequest(focus)
+                  }
+              }
+
+              fun isHeadsetConnected(): Boolean =
+                  audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in HEADSET_TYPES }
+
+              fun speak(text: String) {
+                  if (!ready || text.isBlank()) return
+                  // 밀려 있으면 오래된 문장은 버리고 최신 문장만 읽어 지연을 줄인다
+                  val mode = if (pending.get() >= 2) {
+                      pending.set(0); TextToSpeech.QUEUE_FLUSH
+                  } else TextToSpeech.QUEUE_ADD
+                  if (duck && pending.get() == 0) audio.requestAudioFocus(focus)
+                  pending.incrementAndGet()
+                  tts.speak(text, mode, Bundle(), "u${counter++}")
+              }
+
+              fun shutdown() {
+                  tts.stop()
+                  tts.shutdown()
+                  audio.abandonAudioFocusRequest(focus)
+              }
+
+              companion object {
+                  private val HEADSET_TYPES = setOf(
+                      AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                      AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                      AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                      AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                      AudioDeviceInfo.TYPE_USB_HEADSET,
+                      AudioDeviceInfo.TYPE_BLE_HEADSET,
+                      AudioDeviceInfo.TYPE_HEARING_AID,
+                  )
+              }
+          }
+          END_OF_FILE
+          mkdir -p src/app/src/main/java/com/livetranslate/app
+          cat > src/app/src/main/java/com/livetranslate/app/TranslatorService.kt <<'END_OF_FILE'
+          package com.livetranslate.app
+
+          import android.annotation.SuppressLint
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioPlaybackCaptureConfiguration
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.Process
+          import android.util.Log
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.Translator
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+
+          /**
+           * 소리 캡처 → Vosk(온디바이스 음성 인식) → ML Kit(온디바이스 번역) → 자막창/이어폰 음성
+           */
+          class TranslatorService : Service() {
+
+              private var projection: MediaProjection? = null
+              private var record: AudioRecord? = null
+              private var worker: Thread? = null
+              @Volatile private var running = false
+
+              private var model: Model? = null
+              private var translator: Translator? = null
+              private var speaker: Speaker? = null
+              private var overlay: Overlay? = null
+              private val main = Handler(Looper.getMainLooper())
+
+              private lateinit var lang: Lang
+              private var speak = true
+              private var headsetOnly = true
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP || intent == null) {
+                      stopEverything(); return START_NOT_STICKY
+                  }
+                  if (running) return START_NOT_STICKY
+
+                  lang = Lang.of(intent.getStringExtra(EXTRA_LANG))
+                  val useMic = intent.getBooleanExtra(EXTRA_MIC, false)
+                  speak = intent.getBooleanExtra(EXTRA_SPEAK, true)
+                  headsetOnly = intent.getBooleanExtra(EXTRA_HEADSET_ONLY, true)
+                  val duck = intent.getBooleanExtra(EXTRA_DUCK, true)
+
+                  // 포그라운드 서비스는 MediaProjection을 얻기 전에 시작해야 함(Android 14+)
+                  when {
+                      !useMic -> startForeground(NOTI_ID, buildNotification(),
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                      Build.VERSION.SDK_INT >= 30 -> startForeground(NOTI_ID, buildNotification(),
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                      else -> startForeground(NOTI_ID, buildNotification())
+                  }
+
+                  if (!useMic) {
+                      val code = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+                      @Suppress("DEPRECATION")
+                      val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
+                          intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                      else intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                      if (data == null) { stopEverything(); return START_NOT_STICKY }
+                      val mpm = getSystemService(MediaProjectionManager::class.java)!!
+                      projection = mpm.getMediaProjection(code, data).apply {
+                          registerCallback(object : MediaProjection.Callback() {
+                              override fun onStop() { main.post { stopEverything() } }
+                          }, main)
+                      }
+                  }
+
+                  overlay = Overlay(this) { stopEverything() }.also { it.show() }
+                  speaker = Speaker(this, duck)
+                  translator = Translation.getClient(ModelManager.translatorOptions(lang))
+
+                  running = true
+                  worker = Thread({ runPipeline(useMic) }, "asr").also { it.start() }
+                  return START_NOT_STICKY
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun buildRecord(useMic: Boolean): AudioRecord {
+                  val format = AudioFormat.Builder()
+                      .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                      .setSampleRate(SAMPLE_RATE)
+                      .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                      .build()
+                  val minBuf = AudioRecord.getMinBufferSize(
+                      SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                  val builder = AudioRecord.Builder()
+                      .setAudioFormat(format)
+                      .setBufferSizeInBytes(maxOf(minBuf, SAMPLE_RATE)) // ~0.5초 버퍼
+                  if (useMic) {
+                      builder.setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                  } else {
+                      val cfg = AudioPlaybackCaptureConfiguration.Builder(projection!!)
+                          .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                          .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                          .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                          .build()
+                      builder.setAudioPlaybackCaptureConfig(cfg)
+                  }
+                  return builder.build()
+              }
+
+              private fun runPipeline(useMic: Boolean) {
+                  Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                  try {
+                      overlay?.setStatus("음성 인식 모델 불러오는 중…")
+                      val dir = ModelManager.voskModelDir(this, lang)
+                          ?: throw IllegalStateException("${lang.label} 모델이 없습니다. 먼저 다운로드하세요.")
+                      val m = Model(dir.absolutePath).also { model = it }
+                      val rec = Recognizer(m, SAMPLE_RATE.toFloat())
+
+                      val ar = buildRecord(useMic).also { record = it }
+                      if (ar.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("오디오 캡처를 시작할 수 없습니다")
+                      ar.startRecording()
+                      overlay?.setStatus("● ${lang.label} → 한국어 · ${if (useMic) "마이크" else "재생 소리"}")
+
+                      val buf = ShortArray(SAMPLE_RATE / 10) // 100ms 단위
+                      var lastPartial = ""
+                      var partialSince = 0L
+                      while (running) {
+                          val n = ar.read(buf, 0, buf.size)
+                          if (n <= 0) continue
+                          if (rec.acceptWaveForm(buf, n)) {
+                              emitFinal(JSONObject(rec.result).optString("text"))
+                              lastPartial = ""
+                          } else {
+                              val p = clean(JSONObject(rec.partialResult).optString("partial"))
+                              if (p != lastPartial) {
+                                  if (lastPartial.isEmpty()) partialSince = System.currentTimeMillis()
+                                  lastPartial = p
+                                  overlay?.setPartial(p)
+                              }
+                              // 배경음악 등으로 문장 끝이 안 잡히면 강제로 끊어 번역 (지연 방지)
+                              val tooLong = p.length > MAX_PARTIAL_CHARS
+                              val tooSlow = p.isNotEmpty() && System.currentTimeMillis() - partialSince > MAX_PARTIAL_MS
+                              if (tooLong || tooSlow) {
+                                  emitFinal(JSONObject(rec.finalResult).optString("text"))
+                                  lastPartial = ""
+                              }
+                          }
+                      }
+                      rec.close()
+                  } catch (t: Throwable) {
+                      Log.e(TAG, "pipeline", t)
+                      overlay?.setStatus("오류: ${t.message}")
+                  }
+              }
+
+              private fun clean(raw: String): String {
+                  val t = raw.trim()
+                  return if (lang.joinWithoutSpace) t.replace(" ", "") else t
+              }
+
+              private fun emitFinal(raw: String) {
+                  val src = clean(raw)
+                  if (src.length < 2) return
+                  translator?.translate(src)
+                      ?.addOnSuccessListener { ko ->
+                          overlay?.setTranslation(src, ko)
+                          val sp = speaker ?: return@addOnSuccessListener
+                          if (speak && (!headsetOnly || sp.isHeadsetConnected())) sp.speak(ko)
+                      }
+                      ?.addOnFailureListener { Log.w(TAG, "translate", it) }
+              }
+
+              private fun stopEverything() {
+                  running = false
+                  runCatching { record?.stop() } // 블로킹 중인 read()를 깨움
+                  worker?.join(2000)
+                  worker = null
+                  record?.release(); record = null
+                  projection?.stop(); projection = null
+                  model?.close(); model = null
+                  translator?.close(); translator = null
+                  speaker?.shutdown(); speaker = null
+                  overlay?.hide(); overlay = null
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  stopSelf()
+              }
+
+              override fun onDestroy() {
+                  if (running || overlay != null) stopEverything()
+                  super.onDestroy()
+              }
+
+              private fun buildNotification(): Notification {
+                  val nm = getSystemService(NotificationManager::class.java)!!
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "실시간 번역", NotificationManager.IMPORTANCE_LOW))
+                  val stop = PendingIntent.getService(
+                      this, 1, Intent(this, TranslatorService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE)
+                  val open = PendingIntent.getActivity(
+                      this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  return Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("실시간 번역 중")
+                      .setContentText("탭하면 설정, 중지 버튼으로 종료")
+                      .setContentIntent(open)
+                      .addAction(Notification.Action.Builder(null, "중지", stop).build())
+                      .setOngoing(true)
+                      .build()
+              }
+
+              companion object {
+                  private const val TAG = "TranslatorService"
+                  const val SAMPLE_RATE = 16000
+                  private const val MAX_PARTIAL_CHARS = 60
+                  private const val MAX_PARTIAL_MS = 6000L
+                  private const val NOTI_ID = 7
+                  private const val CHANNEL = "translate"
+
+                  const val ACTION_START = "start"
+                  const val ACTION_STOP = "stop"
+                  const val EXTRA_LANG = "lang"
+                  const val EXTRA_MIC = "mic"
+                  const val EXTRA_SPEAK = "speak"
+                  const val EXTRA_HEADSET_ONLY = "headsetOnly"
+                  const val EXTRA_DUCK = "duck"
+                  const val EXTRA_RESULT_CODE = "code"
+                  const val EXTRA_RESULT_DATA = "data"
+
+                  fun stop(ctx: Context) =
+                      ctx.startService(Intent(ctx, TranslatorService::class.java).setAction(ACTION_STOP))
+              }
+          }
+          END_OF_FILE
+      - name: Build
+        working-directory: src
+        run: gradle assembleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveTranslator-apk
+          path: src/app/build/outputs/apk/release/*.apk
